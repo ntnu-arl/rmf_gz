@@ -79,6 +79,26 @@ class ExperimentStats:
     std_unsafe_rate:        Optional[float] = None
     cert_age_distribution:  Optional[List[float]] = None
 
+    # Sensing delay (age of the newest observation at a filter tick, sim time) over the
+    # runs that report it: mean of the per-run means / 95th percentiles, max over runs
+    # Certificate parts (see sim_runner.RunResult): mean of the per-run rates of each, and
+    # the violation depths of the obstacle CBF (h_) and the FOV function (fov_): pooled mean
+    # of -h over all violating ticks, mean of the per-run 95th percentiles, deepest overall
+    mean_unsafe_sel_rate:      Optional[float] = None
+    mean_unsafe_obst_rate:     Optional[float] = None
+    mean_unsafe_fov_rate:      Optional[float] = None
+    mean_unsafe_fov_rate_rate: Optional[float] = None
+    h_depth_mean:              Optional[float] = None
+    h_depth_p95_mean:          Optional[float] = None
+    h_depth_max:               Optional[float] = None
+    fov_depth_mean:            Optional[float] = None
+    fov_depth_p95_mean:        Optional[float] = None
+    fov_depth_max:             Optional[float] = None
+
+    mean_scan_age_ms:       Optional[float] = None
+    mean_scan_age_p95_ms:   Optional[float] = None
+    max_scan_age_ms:        Optional[float] = None
+
     runs: List[dict] = field(default_factory=list)   # per-run records
 
 
@@ -124,6 +144,12 @@ def compute_stats(results: List[RunResult]) -> ExperimentStats:
 
     compute_filter_stats(s, results)
 
+    ar = [r for r in results if r.scan_age_mean_ms is not None]
+    if ar:
+        s.mean_scan_age_ms     = sum(r.scan_age_mean_ms for r in ar) / len(ar)
+        s.mean_scan_age_p95_ms = sum(r.scan_age_p95_ms  for r in ar) / len(ar)
+        s.max_scan_age_ms      = max(r.scan_age_max_ms  for r in ar)
+
     s.runs = [
         {
             "run":        i + 1,
@@ -157,6 +183,19 @@ def compute_filter_stats(s: ExperimentStats, results: List[RunResult]):
     s.mean_solver_fail_rate,  _ = mean_std([r.n_solver_fail  / r.filter_ticks for r in fr])
     s.mean_cbf_violated_rate, _ = mean_std([r.n_cbf_violated / r.filter_ticks for r in fr])
     s.mean_fov_violated_rate, _ = mean_std([r.n_fov_violated / r.filter_ticks for r in fr])
+
+    pr = [r for r in fr if r.has_parts]
+    if pr:
+        for part in ("sel", "obst", "fov", "fov_rate"):
+            setattr(s, f"mean_unsafe_{part}_rate",
+                    mean_std([getattr(r, f"n_unsafe_{part}") / r.filter_ticks for r in pr])[0])
+    for prefix, count in (("h", "n_unsafe_obst"), ("fov", "n_unsafe_fov")):
+        dr = [r for r in fr if getattr(r, f"{prefix}_depth_mean") is not None and getattr(r, count)]
+        if dr:
+            n = sum(getattr(r, count) for r in dr)
+            setattr(s, f"{prefix}_depth_mean", sum(getattr(r, f"{prefix}_depth_mean") * getattr(r, count) for r in dr) / n)
+            setattr(s, f"{prefix}_depth_p95_mean", sum(getattr(r, f"{prefix}_depth_p95") for r in dr) / len(dr))
+            setattr(s, f"{prefix}_depth_max", max(getattr(r, f"{prefix}_depth_max") for r in dr))
 
     counts = [0] * max(len(r.cert_age_counts) for r in fr)
     for r in fr:
@@ -230,6 +269,9 @@ def print_final_report(s: ExperimentStats, elapsed_total: float):
     print(f"\n  {BOLD}Other Metrics{RST}")
     print(f"  Mean Duration (s)   : {CYAN}{s.mean_duration:7.2f}{RST}  ± {s.std_duration:.2f}")
     print(f"  Mean Intervention   : {CYAN}{s.mean_intervention:7.4f}{RST}  ± {s.std_intervention:.4f}")
+    if s.mean_scan_age_ms is not None:
+        print(f"  Scan age (ms, sim)  : {CYAN}{s.mean_scan_age_ms:7.1f}{RST}  mean,"
+              f" {s.mean_scan_age_p95_ms:.1f} p95, {s.max_scan_age_ms:.1f} max")
 
     if s.n_filter_runs:
         print(f"\n  {BOLD}Safety filter  ({s.n_filter_runs} runs, {s.filter_ticks} ticks, mean of run rates){RST}")
@@ -237,6 +279,14 @@ def print_final_report(s: ExperimentStats, elapsed_total: float):
               f"   (solver {s.mean_solver_fail_rate*100:.2f}%, CBF {s.mean_cbf_violated_rate*100:.2f}%,"
               f" FOV {s.mean_fov_violated_rate*100:.2f}%)")
         print(f"  Certificate h < 0   : {CYAN}{s.mean_unsafe_rate*100:6.2f}%{RST}  ± {s.std_unsafe_rate*100:.2f}%")
+        if s.mean_unsafe_obst_rate is not None:
+            depth = lambda p: ("" if getattr(s, f"{p}_depth_mean") is None else
+                               f", depth mean {getattr(s, f'{p}_depth_mean'):.3f}, p95 {getattr(s, f'{p}_depth_p95_mean'):.3f},"
+                               f" max {getattr(s, f'{p}_depth_max'):.3f}")
+            print(f"    obstacle CBF < 0  : {s.mean_unsafe_obst_rate*100:6.2f}%{depth('h')}")
+            print(f"    FOV function < 0  : {s.mean_unsafe_fov_rate*100:6.2f}%{depth('fov')}")
+            print(f"    FOV rate term < 0 : {s.mean_unsafe_fov_rate_rate*100:6.2f}%")
+            print(f"    selection value<0 : {s.mean_unsafe_sel_rate*100:6.2f}%")
         if s.cert_age_distribution:
             print("  Certificate age     : " + "  ".join(f"{age}:{p*100:.1f}%"
                                                          for age, p in enumerate(s.cert_age_distribution)))
@@ -363,6 +413,19 @@ def _save_results(stats: ExperimentStats, path: str):
             "std_unsafe_rate":        _round(stats.std_unsafe_rate),
             "cert_age_distribution":  (None if stats.cert_age_distribution is None
                                        else [round(p, 4) for p in stats.cert_age_distribution]),
+            "mean_unsafe_sel_rate":   _round(stats.mean_unsafe_sel_rate),
+            "mean_unsafe_obst_rate":  _round(stats.mean_unsafe_obst_rate),
+            "mean_unsafe_fov_rate":   _round(stats.mean_unsafe_fov_rate),
+            "mean_unsafe_fov_rate_rate": _round(stats.mean_unsafe_fov_rate_rate),
+            "h_depth_mean":           _round(stats.h_depth_mean),
+            "h_depth_p95_mean":       _round(stats.h_depth_p95_mean),
+            "h_depth_max":            _round(stats.h_depth_max),
+            "fov_depth_mean":         _round(stats.fov_depth_mean),
+            "fov_depth_p95_mean":     _round(stats.fov_depth_p95_mean),
+            "fov_depth_max":          _round(stats.fov_depth_max),
+            "mean_scan_age_ms":       _round(stats.mean_scan_age_ms, 2),
+            "mean_scan_age_p95_ms":   _round(stats.mean_scan_age_p95_ms, 2),
+            "max_scan_age_ms":        _round(stats.max_scan_age_ms, 2),
         },
         "runs": stats.runs,
     }

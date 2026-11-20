@@ -42,6 +42,17 @@ if __name__ == '__main__':
         default=None,
         help='Base random seed (default: random per run).'
     )
+    parser.add_argument(
+        '--name', '-n',
+        default=None,
+        help='Write the world as <name>.sdf with its own mesh random_spheres_<name>.dae, so several '
+             'worlds can be generated at once (default: random3d.sdf and random_spheres.dae).'
+    )
+    parser.add_argument(
+        '--world_dir',
+        default=PATH_WORLDS,
+        help='Directory the SDF file is written to (default: resources/worlds).'
+    )
     args = parser.parse_args()
 
     ## load the SDF file
@@ -109,7 +120,8 @@ if __name__ == '__main__':
 
     ## export dae
     # IGNITION GAZEBO FIX: Ensure absolute path resolution
-    mesh_filename = os.path.abspath(os.path.join(PATH_MODELS, 'random_spheres.dae'))
+    mesh_name = 'random_spheres.dae' if args.name is None else f'random_spheres_{args.name}.dae'
+    mesh_filename = os.path.abspath(os.path.join(PATH_MODELS, mesh_name))
     merged_mesh = trimesh.util.concatenate(meshes)
     merged_mesh.export(mesh_filename)
 
@@ -169,6 +181,7 @@ if __name__ == '__main__':
     world.append(rwall)
 
     ## write the updated SDF file to a new file
-    tree.write(os.path.join(PATH_WORLDS, 'random3d.sdf'), xml_declaration=True, method='xml', encoding='UTF-8')
+    world_name = 'random3d.sdf' if args.name is None else f'{args.name}.sdf'
+    tree.write(os.path.join(args.world_dir, world_name), xml_declaration=True, method='xml', encoding='UTF-8')
 
     print('randomization complete, new world file saved')

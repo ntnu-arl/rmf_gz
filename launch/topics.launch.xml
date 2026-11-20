@@ -66,6 +66,12 @@
             <remap from="$(var sensor_prefix)/lidar/scan/points" to="lidar/points"/>
         </node>
 
+        <!-- scan acknowledgements of the controller for the LidarLockstep system -->
+        <node pkg="ros_gz_bridge" exec="parameter_bridge" name="ros_gz_bridge_lidar_ack"
+              args="/model/$(var robot_name)/lidar/ack@rosgraph_msgs/msg/Clock]gz.msgs.Clock">
+            <remap from="/model/$(var robot_name)/lidar/ack" to="lidar/ack"/>
+        </node>
+
         <node pkg="ros_gz_bridge" exec="parameter_bridge" name="ros_gz_bridge_imu"
               args="$(var sensor_prefix)/imu/imu@sensor_msgs/msg/Imu[gz.msgs.IMU">
             <remap from="$(var sensor_prefix)/imu/imu" to="imu"/>

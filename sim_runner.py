@@ -22,6 +22,8 @@ import os
 import signal
 import threading
 import argparse
+import math
+import re
 import yaml
 from typing import List, Tuple, Optional
 from dataclasses import dataclass, field
@@ -36,7 +38,7 @@ try:
     from nav_msgs.msg import Odometry
     from sensor_msgs.msg import Imu
     from geometry_msgs.msg import Twist
-    from std_msgs.msg import Float32MultiArray
+    from std_msgs.msg import Float32, Float32MultiArray
     ROS_AVAILABLE = True
 except ImportError:
     ROS_AVAILABLE = False
@@ -173,6 +175,17 @@ def wait_for_controller_subscription(node: Node, odom_topic: str, timeout: float
     return False
 
 
+def world_step_size(world: str, default: float = 0.001) -> float:
+    '''Physics step of a world [s], from the installed SDF the launch file loads.'''
+    sdf = os.path.join("install/rmf_gz/share/rmf_gz/resources/worlds", f"{world}.sdf")
+    try:
+        with open(sdf) as f:
+            m = re.search(r"<max_step_size>\s*([0-9.eE+-]+)\s*</max_step_size>", f.read())
+        return float(m.group(1)) if m else default
+    except OSError:
+        return default
+
+
 # ── Per-run telemetry ─────────────────────────────────────────────────────────
 
 @dataclass
@@ -193,8 +206,54 @@ class RunResult:
     n_cbf_violated:     int  = 0      # a soft CBF row needed a slack
     n_fov_violated:     int  = 0      # a soft FOV row needed a slack
     n_infeasible:       int  = 0      # any of the three above
-    n_unsafe:           int  = 0      # min CBF value of the selected certificate < 0
+    n_unsafe:           int  = 0      # certificate < 0, see below
     cert_age_counts:    list = field(default_factory=list)  # ticks per certificate age (0 = newest)
+
+    # Certificate parts of the selected observation (filters publishing h_obst, h_fov and
+    # fov_rate, see FILTER_DIAG_TOPIC), each counted on its own (they overlap):
+    #   n_unsafe_obst      obstacle CBF < 0
+    #   n_unsafe_fov       FOV function < 0 (a control point outside the frustum)
+    #   n_unsafe_fov_rate  first FOV HOCBF term < 0 (leaving the frustum too fast)
+    # For these filters n_unsafe counts obstacle CBF or FOV function < 0, and n_unsafe_sel
+    # the value the certificate is selected on (FOV rate term included), which is what
+    # n_unsafe counted before; for the other filters n_unsafe keeps that meaning.
+    # Depths -h over the violating ticks; None when nothing was violated
+    has_parts:          bool = False  # the filter publishes the parts
+    n_unsafe_sel:       int  = 0
+    n_unsafe_obst:      int  = 0
+    n_unsafe_fov:       int  = 0
+    n_unsafe_fov_rate:  int  = 0
+    h_depth_mean:       Optional[float] = None
+    h_depth_p95:        Optional[float] = None
+    h_depth_max:        Optional[float] = None
+    fov_depth_mean:     Optional[float] = None
+    fov_depth_p95:      Optional[float] = None
+    fov_depth_max:      Optional[float] = None
+
+    def set_depths(self, prefix: str, depths: list):
+        '''Mean, 95th percentile and max of the violation depths into <prefix>_depth_*.'''
+        if not depths:
+            return
+        d = sorted(depths)
+        setattr(self, f"{prefix}_depth_mean", sum(d) / len(d))
+        setattr(self, f"{prefix}_depth_p95", d[min(len(d) - 1, int(0.95 * len(d)))])
+        setattr(self, f"{prefix}_depth_max", d[-1])
+
+    # Age of the newest observation at each filter tick (sim time, SCAN_AGE_TOPIC), over
+    # the mission window; None if the filter does not publish it. Render and transport
+    # latency in sim time, so it shows whether parallel runs see the same sensing delay
+    # as sequential ones
+    scan_age_mean_ms:   Optional[float] = None
+    scan_age_p95_ms:    Optional[float] = None
+    scan_age_max_ms:    Optional[float] = None
+
+    def set_scan_ages(self, ages_s: list):
+        if not ages_s:
+            return
+        ms = sorted(a * 1e3 for a in ages_s)
+        self.scan_age_mean_ms = sum(ms) / len(ms)
+        self.scan_age_p95_ms  = ms[min(len(ms) - 1, int(0.95 * len(ms)))]
+        self.scan_age_max_ms  = ms[-1]
 
     def _rate(self, n: int) -> Optional[float]:
         return n / self.filter_ticks if self.filter_ticks else None
@@ -222,21 +281,50 @@ class RunResult:
             "fov_violated_rate":   _round(self._rate(self.n_fov_violated)),
             "unsafe_rate":         _round(self.unsafe_rate),
             "cert_age_counts":     list(self.cert_age_counts),
+            "has_parts":           self.has_parts,
+            "n_unsafe_sel":        self.n_unsafe_sel,
+            "n_unsafe_obst":       self.n_unsafe_obst,
+            "n_unsafe_fov":        self.n_unsafe_fov,
+            "n_unsafe_fov_rate":   self.n_unsafe_fov_rate,
+            "h_depth_mean":        _round(self.h_depth_mean),
+            "h_depth_p95":         _round(self.h_depth_p95),
+            "h_depth_max":         _round(self.h_depth_max),
+            "fov_depth_mean":      _round(self.fov_depth_mean),
+            "fov_depth_p95":       _round(self.fov_depth_p95),
+            "fov_depth_max":       _round(self.fov_depth_max),
+            "scan_age_mean_ms":    _round(self.scan_age_mean_ms, 2),
+            "scan_age_p95_ms":     _round(self.scan_age_p95_ms, 2),
+            "scan_age_max_ms":     _round(self.scan_age_max_ms, 2),
         }
 
     def load_filter_record(self, rec: dict):
         '''Inverse of filter_record; missing keys (other controllers, errored runs) leave the defaults.'''
         for key in ("filter_ticks", "n_solver_fail", "n_cbf_violated", "n_fov_violated",
-                    "n_infeasible", "n_unsafe"):
+                    "n_infeasible", "n_unsafe", "n_unsafe_sel", "n_unsafe_obst", "n_unsafe_fov",
+                    "n_unsafe_fov_rate"):
             setattr(self, key, int(rec.get(key, 0)))
         self.cert_age_counts = list(rec.get("cert_age_counts", []))
+        self.has_parts = bool(rec.get("has_parts", False))
+        for key in ("scan_age_mean_ms", "scan_age_p95_ms", "scan_age_max_ms",
+                    "h_depth_mean", "h_depth_p95", "h_depth_max",
+                    "fov_depth_mean", "fov_depth_p95", "fov_depth_max"):
+            setattr(self, key, rec.get(key))
+
+    # set when the result is rebuilt from a per-run record, which keeps only the mean and
+    # max speed instead of the samples (run_ablation_parallel.py)
+    mean_v_record: Optional[float] = None
+    max_v_record:  Optional[float] = None
 
     @property
     def mean_velocity(self) -> float:
+        if self.mean_v_record is not None:
+            return self.mean_v_record
         return sum(self.velocities) / len(self.velocities) if self.velocities else 0.0
 
     @property
     def max_velocity(self) -> float:
+        if self.max_v_record is not None:
+            return self.max_v_record
         return max(self.velocities) if self.velocities else 0.0
 
     @property
@@ -248,8 +336,10 @@ def _round(x: Optional[float], nd: int = 4) -> Optional[float]:
     return None if x is None else round(x, nd)
 
 
-# [solver_failed, cbf_violated, fov_violated, h_min, cert_age, n_buffered], see sim_node_lidar2.py
+# [solver_failed, cbf_violated, fov_violated, h_min, cert_age, n_buffered(, h_obst)], see sim_node_lidar2.py
 FILTER_DIAG_TOPIC = '/rmf/filter/diag'
+# age of the newest observation at every filter tick [s], see node_base.py
+SCAN_AGE_TOPIC = '/rmf/filter/scan_age'
 
 
 class RunMonitor(Node):
@@ -290,6 +380,10 @@ class RunMonitor(Node):
         self._heur_sub = None
         self._acc_sub = None
         self._diag_sub = None
+        self._age_sub  = None
+        self.scan_ages: list = []
+        self.h_depths:   list = []    # -h_obst of the ticks whose obstacle CBF is negative
+        self.fov_depths: list = []    # -h_fov of the ticks with a control point outside the frustum
 
     # ── ROS callbacks ─────────────────────────────────────────────────────────
 
@@ -426,10 +520,31 @@ class RunMonitor(Node):
             r.n_cbf_violated += cbf_v > 0.5
             r.n_fov_violated += fov_v > 0.5
             r.n_infeasible   += (failed > 0.5) or (cbf_v > 0.5) or (fov_v > 0.5)
-            r.n_unsafe       += h_min < 0.0
+            if len(msg.data) > 8:
+                h_obst, h_fov, fov_rate = msg.data[6:9]
+                has_fov = not math.isnan(h_fov)
+                r.has_parts     = True
+                r.n_unsafe_sel += h_min < 0.0
+                r.n_unsafe     += h_obst < 0.0 or (has_fov and h_fov < 0.0)
+                if h_obst < 0.0:
+                    r.n_unsafe_obst += 1
+                    self.h_depths.append(-h_obst)
+                if has_fov and h_fov < 0.0:
+                    r.n_unsafe_fov += 1
+                    self.fov_depths.append(-h_fov)
+                r.n_unsafe_fov_rate += has_fov and fov_rate < 0.0
+            else:
+                r.n_unsafe += h_min < 0.0
             if age >= len(r.cert_age_counts):
                 r.cert_age_counts.extend([0] * (age + 1 - len(r.cert_age_counts)))
             r.cert_age_counts[age] += 1
+
+    def _age_cb(self, msg: Float32):
+        if self.done.is_set():
+            return
+        with self._lock:
+            if self._mission_armed:
+                self.scan_ages.append(msg.data)
 
     # ── Lifecycle ─────────────────────────────────────────────────────────────
 
@@ -443,6 +558,7 @@ class RunMonitor(Node):
         self._heur_sub = self.create_subscription(Twist, '/rmf/cmd/heuristic_acc', self._heur_cb, 10)
         self._acc_sub  = self.create_subscription(Twist, '/rmf/cmd/acc', self._acc_cb, 10)
         self._diag_sub = self.create_subscription(Float32MultiArray, FILTER_DIAG_TOPIC, self._diag_cb, 50)
+        self._age_sub  = self.create_subscription(Float32, SCAN_AGE_TOPIC, self._age_cb, 50)
 
     def unsubscribe(self):
         if self._odom_sub:
@@ -455,6 +571,8 @@ class RunMonitor(Node):
             self.destroy_subscription(self._acc_sub)
         if self._diag_sub:
             self.destroy_subscription(self._diag_sub)
+        if self._age_sub:
+            self.destroy_subscription(self._age_sub)
 
 
 # ── Per-run report ────────────────────────────────────────────────────────────
@@ -466,6 +584,9 @@ def print_run_statistics(r: RunResult):
     print(f"  max x / duration    : {r.max_x:.2f} m / {r.duration_s:.1f} s")
     print(f"  velocity mean / max : {r.mean_velocity:.2f} / {r.max_velocity:.2f} m/s")
     print(f"  mean intervention   : {r.mean_intervention:.4f}")
+    if r.scan_age_mean_ms is not None:
+        print(f"  scan age mean / p95 / max : {r.scan_age_mean_ms:.1f} / {r.scan_age_p95_ms:.1f} / "
+              f"{r.scan_age_max_ms:.1f} ms (sim)")
     if r.filter_ticks:
         rate = lambda n: f"{n / r.filter_ticks * 100:6.2f}%  ({n}/{r.filter_ticks})"
         print(f"  filter ticks        : {r.filter_ticks}")
@@ -474,6 +595,14 @@ def print_run_statistics(r: RunResult):
         print(f"    CBF slack         : {rate(r.n_cbf_violated)}")
         print(f"    FOV slack         : {rate(r.n_fov_violated)}")
         print(f"  certificate h < 0   : {rate(r.n_unsafe)}")
+        depth = lambda p: ("" if getattr(r, f"{p}_depth_mean") is None else
+                           f", depth mean {getattr(r, f'{p}_depth_mean'):.3f} / p95 {getattr(r, f'{p}_depth_p95'):.3f}"
+                           f" / max {getattr(r, f'{p}_depth_max'):.3f}")
+        if r.has_parts:
+            print(f"    obstacle CBF < 0  : {rate(r.n_unsafe_obst)}{depth('h')}")
+            print(f"    FOV function < 0  : {rate(r.n_unsafe_fov)}{depth('fov')}")
+            print(f"    FOV rate term < 0 : {rate(r.n_unsafe_fov_rate)}")
+            print(f"    selection value<0 : {rate(r.n_unsafe_sel)}")
         print("  certificate age     : " + "  ".join(f"{age}:{n / r.filter_ticks * 100:.1f}%"
                                                      for age, n in enumerate(r.cert_age_counts)))
     print(f"  ────────────────────────────────────────────────────────", flush=True)
@@ -487,6 +616,7 @@ def run_single(
     world_override: str      = None,
     headless_override: bool  = None,
     timeout_override: float  = None,
+    rtf_override: float      = None,
 ) -> RunResult:
     """
     Starts the monitor node, launches the controller, launches Gazebo sim,
@@ -515,6 +645,11 @@ def run_single(
     world         = world_override if world_override is not None else sim_cfg.get('world_name', 'random3d')
     headless      = headless_override if headless_override is not None else sim_cfg.get('headless', True)
     run_timeout_s = timeout_override if timeout_override is not None else sim_cfg.get('run_timeout_s', 300.0)
+    # Gazebo paces the simulation to this fraction of wall time. The sensing delay in
+    # sim time is the wall-clock render/transport/encode time times this factor, so
+    # running several environments at once at a lower factor keeps the delay at the
+    # level of a single environment at 1.0
+    rtf           = rtf_override if rtf_override is not None else sim_cfg.get('real_time_factor', 1.0)
 
     robot_name = sim_cfg.get('robot_name', 'rmf')
     spawn_x    = sim_cfg.get('spawn_pose', {}).get('x', 0.0)
@@ -568,19 +703,29 @@ def run_single(
             f"ros2 launch rmf_gz start_sim.launch.xml "
             f"world:={world} headless:={headless_str} "
             f"robot_name:={robot_name} "
+            f"update_rate:={rtf / world_step_size(world):g} "
             f"x:={spawn_x} y:={spawn_y} z:={spawn_z}"
         )
         start_process(["bash", "-c", launch_cmd], name="lmf_sim", env=ros_ws_env)
 
         # 4. Wait for termination ─────────────────────────────────────────────
-        print(f"  Monitoring... (hard timeout {run_timeout_s:.0f} s sim time)")
+        lockstep = "on" if os.environ.get("RMF_LIDAR_LOCKSTEP") == "1" else "off"
+        print(f"  Monitoring... (hard timeout {run_timeout_s:.0f} s sim time, real-time factor {rtf:g}, "
+              f"lidar lockstep {lockstep})")
 
         wall_start   = time.time()
-        wall_timeout = (run_timeout_s * 5.0) + 30.0
+        wall_timeout = (run_timeout_s * 5.0 / rtf) + 30.0
+        # Set by run_ablation_parallel.py only: give up early on a run whose drone never
+        # reaches the takeoff point (the controller stalls at startup now and then under
+        # heavy load), so the slot can retry it instead of waiting out wall_timeout
+        arm_timeout  = float(os.environ.get("SIM_RUNNER_ARM_TIMEOUT_S", "inf"))
 
         while not monitor.done.is_set():
             if time.time() - wall_start > wall_timeout:
                 print("  [!] Wall-clock safety timeout triggered (Gazebo might have crashed).")
+                break
+            if monitor._start_time is None and time.time() - wall_start > arm_timeout:
+                print(f"  [!] Takeoff point not reached within {arm_timeout:.0f} s wall time, aborting the run.")
                 break
 
             if monitor._start_time is not None and monitor.latest_time is not None:
@@ -598,6 +743,10 @@ def run_single(
             result.exit_code = ExitCode.ERROR
         else:
             result = monitor.result
+            with monitor._lock:
+                result.set_scan_ages(monitor.scan_ages)
+                result.set_depths("h", monitor.h_depths)
+                result.set_depths("fov", monitor.fov_depths)
 
     finally:
         cleanup()
@@ -638,6 +787,7 @@ def _parse_args():
     p.add_argument("--world",    default=None, help="Override world name from YAML")
     p.add_argument("--headless", action="store_true", help="Force headless mode if passed")
     p.add_argument("--timeout",  type=float, default=None, help="Override timeout from YAML")
+    p.add_argument("--rtf",      type=float, default=None, help="Override real-time factor from YAML")
     return p.parse_args()
 
 
@@ -657,5 +807,6 @@ if __name__ == "__main__":
         world_override=args.world,
         headless_override=cli_headless,
         timeout_override=args.timeout,
+        rtf_override=args.rtf,
     )
     sys.exit(int(r.exit_code))

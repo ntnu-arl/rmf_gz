@@ -472,6 +472,10 @@
         <static_update_frequency>50</static_update_frequency>
     </plugin>
 
+    <!-- holds the simulation until the controller has the latest lidar scan; inert unless
+         RMF_LIDAR_LOCKSTEP=1 (set by run_ablation_parallel.py), see src/LidarLockstep.cc -->
+    <plugin filename="RmfLidarLockstep" name="rmf_gz::LidarLockstep"/>
+
     <plugin filename="libgz-sim-odometry-publisher-system.so" name="gz::sim::systems::OdometryPublisher">
         <dimensions>3</dimensions>
         <odom_publish_frequency>100</odom_publish_frequency>

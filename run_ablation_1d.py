@@ -68,6 +68,10 @@ def main():
     parser.add_argument("--outdir", default="results", help="Base directory for json results")
     args = parser.parse_args()
 
+    # the sequential sweep runs the simulation free, without the lidar lockstep of
+    # run_ablation_parallel.py, even if the variable leaked into this shell
+    os.environ.pop("RMF_LIDAR_LOCKSTEP", None)
+
     config_path = os.path.abspath(os.path.expanduser(args.config))
     try:
         with open(config_path, 'r') as f:
