@@ -38,10 +38,29 @@ if __name__ == '__main__':
         help='Radius of the vertical pillar obstacles (default: 0.5).'
     )
     parser.add_argument(
+        '--pillar_radius_range', '-prr',
+        type=float, nargs=2, default=None, metavar=('LO', 'HI'),
+        help='Give every pillar its own radius, uniform in [LO, HI] (overrides --pillar_radius). The radii are '
+             'drawn after all centres, from numpy default_rng(base seed + 7), as the double-integrator benchmark '
+             '(neural_method_ablation_2d/double_integrator, --pillar-radius-range) does, so a seed gives the '
+             'same world in both.'
+    )
+    parser.add_argument(
         '--seed', '-s',
         type=int,
         default=None,
         help='Base random seed (default: random per run).'
+    )
+    parser.add_argument(
+        '--name', '-n',
+        default=None,
+        help='Write the world as <name>.sdf with its own mesh random_pillars_<name>.dae, so several '
+             'worlds can be generated at once (default: random2d.sdf and random_pillars.dae).'
+    )
+    parser.add_argument(
+        '--world_dir',
+        default=PATH_WORLDS,
+        help='Directory the SDF file is written to (default: resources/worlds).'
     )
     args = parser.parse_args()
 
@@ -97,20 +116,28 @@ if __name__ == '__main__':
     # vertical pillar spanning the full corridor height (floor to ceiling)
     base_mesh = trimesh.creation.cylinder(radius=args.pillar_radius, height=poisson_domain_size)
 
+    centers = []
     for j, r in enumerate(chunks_radius):
         poisson_obs = random_poses(1000, r, poisson_domain_size, seed=base_seed+j)
         n_obstacles = poisson_obs.shape[0]
         print(f'placing {n_obstacles} obstacles in the chunk {j} (Poisson radius: {r})')
-        for pos in poisson_obs:
-            mesh = base_mesh.copy()
-            mesh.apply_translation([pos[0] + x_offset, pos[1], poisson_domain_size / 2])
-            meshes.append(mesh)
-
+        centers += [(pos[0] + x_offset, pos[1]) for pos in poisson_obs]
         x_offset += poisson_domain_size + 1
+
+    if args.pillar_radius_range is not None:
+        radii = np.random.default_rng(base_seed + 7).uniform(*args.pillar_radius_range, len(centers))
+    else:
+        radii = np.full(len(centers), args.pillar_radius)
+    for (cx, cy), pr in zip(centers, radii):
+        mesh = base_mesh.copy() if args.pillar_radius_range is None else \
+            trimesh.creation.cylinder(radius=pr, height=poisson_domain_size)
+        mesh.apply_translation([cx, cy, poisson_domain_size / 2])
+        meshes.append(mesh)
 
     ## export dae
     # IGNITION GAZEBO FIX: Ensure absolute path resolution
-    mesh_filename = os.path.abspath(os.path.join(PATH_MODELS, 'random_pillars.dae'))
+    mesh_name = 'random_pillars.dae' if args.name is None else f'random_pillars_{args.name}.dae'
+    mesh_filename = os.path.abspath(os.path.join(PATH_MODELS, mesh_name))
     merged_mesh = trimesh.util.concatenate(meshes)
     merged_mesh.export(mesh_filename)
 
@@ -170,6 +197,7 @@ if __name__ == '__main__':
     world.append(rwall)
 
     ## write the updated SDF file to a new file
-    tree.write(os.path.join(PATH_WORLDS, 'random2d.sdf'), xml_declaration=True, method='xml', encoding='UTF-8')
+    world_name = 'random2d.sdf' if args.name is None else f'{args.name}.sdf'
+    tree.write(os.path.join(args.world_dir, world_name), xml_declaration=True, method='xml', encoding='UTF-8')
 
     print('randomization complete, new world file saved')

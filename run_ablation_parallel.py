@@ -56,14 +56,17 @@ HERE = Path(__file__).resolve().parent
 WS = HERE.parent.parent                      # /home/arl/lmf_ws
 SRC_RES = HERE / "resources"
 INSTALL_RES = WS / "install/rmf_gz/share/rmf_gz/resources"
-WORLD_GEN = HERE / "scripts/rand_poisson3d.py"
-DEFAULT_CONTROLLER = "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/sim_node_lidar_regression.py"
+# world generator per world type: "3d" spheres in a box (the ablation), "2d" floor-to-ceiling pillars
+# (the 2D benchmark, neural_method_ablation_2d); both take -r, -sr, --name and --world_dir
+WORLD_GENS = {"3d": HERE / "scripts/rand_poisson3d.py", "2d": HERE / "scripts/rand_poisson2d.py"}
+WORLD_GEN = WORLD_GENS["3d"]
+DEFAULT_CONTROLLER = "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/baselines/sim_node_lidar_regression.py"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # World pool
 # ──────────────────────────────────────────────────────────────────────────────
-def build_world_pool(n, density, sphere_radius, prefix="ablpar"):
+def build_world_pool(n, density, sphere_radius, prefix="ablpar", world_type="3d"):
     """
     Generate n distinct worlds in parallel, each under its own name: the SDF goes
     to the install share dir as <name>.sdf and references its own mesh
@@ -74,16 +77,28 @@ def build_world_pool(n, density, sphere_radius, prefix="ablpar"):
     worlds_dst_dir.mkdir(parents=True, exist_ok=True)
     names = [f"{prefix}_{k:03d}" for k in range(n)]
 
+    # Each generator process seeds itself from OS entropy, so the worlds differ, unless WORLD_SEED_BASE is set:
+    # then world k gets the base seed WORLD_SEED_BASE + 10 k (rand_poisson*.py seeds chunk j with seed + j), the
+    # scheme of the double-integrator benchmark (neural_method_ablation_2d/double_integrator, world_seed), so
+    # both simulate the same worlds.
+    seed_base = os.environ.get("WORLD_SEED_BASE")
+    radius_range = os.environ.get("WORLD_PILLAR_RADIUS_RANGE")
+
     def generate(name):
-        # each generator process seeds itself from OS entropy, so the worlds differ
-        subprocess.run([sys.executable, str(WORLD_GEN), "-r", str(density), "-sr", str(sphere_radius),
-                        "--name", name, "--world_dir", str(worlds_dst_dir)],
-                       check=True, stdout=subprocess.DEVNULL)
+        cmd = [sys.executable, str(WORLD_GENS[world_type]), "-r", str(density), "-sr", str(sphere_radius),
+               "--name", name, "--world_dir", str(worlds_dst_dir)]
+        if seed_base is not None:
+            cmd += ["-s", str(int(seed_base) + 10 * names.index(name))]
+        # WORLD_PILLAR_RADIUS_RANGE="lo,hi" (2d worlds): one radius per pillar, uniform in [lo, hi]
+        if radius_range is not None and world_type == "2d":
+            cmd += ["--pillar_radius_range", *radius_range.split(",")]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
 
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) // 2)) as pool:
         list(pool.map(generate, names))
-    print(f"  generated {n} worlds (density {density}, r {sphere_radius}) in {time.time() - t0:.0f} s", flush=True)
+    print(f"  generated {n} {world_type} worlds (density {density}, r {sphere_radius}) in {time.time() - t0:.0f} s"
+          + (f", seeds {int(seed_base)} + 10 k" if seed_base is not None else ""), flush=True)
     return names
 
 
@@ -91,6 +106,8 @@ def clear_world_pool(prefix="ablpar"):
     for p in (INSTALL_RES / "worlds").glob(f"{prefix}_*.sdf"):
         p.unlink()
     for p in (SRC_RES / "environment_assets").glob(f"random_spheres_{prefix}_*.dae"):
+        p.unlink()
+    for p in (SRC_RES / "environment_assets").glob(f"random_pillars_{prefix}_*.dae"):
         p.unlink()
 
 
@@ -170,6 +187,8 @@ def main():
                     help="run the simulations free (sequential scheme) instead of in lockstep with the lidar")
     ap.add_argument("--domain-base", type=int, default=20, help="first ROS_DOMAIN_ID (0-101 is the safe range)")
     ap.add_argument("--keep-worlds", action="store_true")
+    ap.add_argument("--world-type", choices=sorted(WORLD_GENS), default="3d",
+                    help="3d: spheres (rand_poisson3d.py, default); 2d: vertical pillars (rand_poisson2d.py)")
     # worker mode
     ap.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--work", help=argparse.SUPPRESS)
@@ -206,7 +225,8 @@ def main():
 
     # named after the first domain, so invocations on disjoint domains can run side by side
     pool_prefix = f"ablpar{args.domain_base}"
-    worlds = build_world_pool(args.runs, args.density, args.sphere_radius, prefix=pool_prefix)
+    worlds = build_world_pool(args.runs, args.density, args.sphere_radius, prefix=pool_prefix,
+                              world_type=args.world_type)
 
     # round-robin so every slot gets a mix of settings; if a slot dies, the loss
     # is spread over settings rather than wiping one out

@@ -41,10 +41,17 @@ def main():
     ap.add_argument("--rtf", type=float, default=None, help="real-time factor cap (default: from config)")
     ap.add_argument("--only", nargs="+", metavar="RADIUS:DENSITY", default=None,
                     help="run only these (sphere radius, density) batches, e.g. --only 0.1:1.5 0.1:1.75")
+    ap.add_argument("--domain-base", type=int, default=None,
+                    help="first ROS_DOMAIN_ID of the slots (run_ablation_parallel.py, default 20); give "
+                         "concurrent sweeps disjoint ranges, which also separates their worlds and partitions")
+    ap.add_argument("--world-type", choices=["2d", "3d"], default=None,
+                    help="world generator (run_ablation_parallel.py); default: 2d if the config's "
+                         "simulation.world_name is random2d, else 3d")
     args = ap.parse_args()
     only = None if args.only is None else {tuple(float(x) for x in s.split(":")) for s in args.only}
 
     master_cfg = yaml.safe_load(open(args.config))
+    world_type = args.world_type or ("2d" if master_cfg["simulation"].get("world_name") == "random2d" else "3d")
     abl = master_cfg['ablation']
     densities = abl.get('densities', [1.5, 2.0, 3.0])
     radii = abl.get('radii', [0.5])
@@ -88,7 +95,7 @@ def main():
     n_batches = len(batches) * len(densities)
     print(f"\n{'='*70}\n  PARALLEL 1D SWEEP — {len(batches)} settings x {len(densities)} densities x "
           f"{num_runs} runs = {n_batches * num_runs} runs, {args.slots} slots\n"
-          f"  controller {ctrl_script}\n  output     {outdir}\n{'='*70}", flush=True)
+          f"  controller {ctrl_script}\n  worlds     {world_type}\n  output     {outdir}\n{'='*70}", flush=True)
 
     t0, done = time.time(), 0
     try:
@@ -121,6 +128,10 @@ def main():
                        "--outdir", str(sweep_dir)]
                 if args.rtf is not None:
                     cmd += ["--rtf", str(args.rtf)]
+                if args.domain_base is not None:
+                    cmd += ["--domain-base", str(args.domain_base)]
+                if world_type != "3d":
+                    cmd += ["--world-type", world_type]
                 if subprocess.run(cmd).returncode != 0:
                     print(f"  [!] batch failed, continuing with the next one", flush=True)
     except KeyboardInterrupt:

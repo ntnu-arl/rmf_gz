@@ -6,10 +6,11 @@ ablation:
   densities: [1.5, 2.0, 3.0]
   radii: [0.5]
   experiment_script_path: "src/rmf_gz/run_experiment.py"
-  controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/sim_node_lidar2.py"
-  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/sim_node_lidar_regression.py"
-  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/sim_node_lidar_ccbf.py"
-  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/sim_node_lidar_daf.py"
+  controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/ncbf_lidar_node.py"
+  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/ROS2/ncbf_camera_node.py"  # needs the depth_cam sensor in the rmf model
+  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/baselines/sim_node_lidar_regression.py"
+  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/baselines/sim_node_lidar_ccbf.py"
+  #controller_script_path: "/home/arl/nCBF3D/nCBF3D/G_ROS_interface/baselines/sim_node_lidar_daf.py"
 
 
 # ===========================================================

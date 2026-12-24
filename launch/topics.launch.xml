@@ -72,6 +72,13 @@
             <remap from="/model/$(var robot_name)/lidar/ack" to="lidar/ack"/>
         </node>
 
+        <!-- depth image acknowledgements of the camera filter for the LidarLockstep system in
+             camera mode (RMF_CAMERA_LOCKSTEP=1) -->
+        <node pkg="ros_gz_bridge" exec="parameter_bridge" name="ros_gz_bridge_cam_ack"
+              args="/model/$(var robot_name)/cam/ack@rosgraph_msgs/msg/Clock]gz.msgs.Clock">
+            <remap from="/model/$(var robot_name)/cam/ack" to="cam/ack"/>
+        </node>
+
         <node pkg="ros_gz_bridge" exec="parameter_bridge" name="ros_gz_bridge_imu"
               args="$(var sensor_prefix)/imu/imu@sensor_msgs/msg/Imu[gz.msgs.IMU">
             <remap from="$(var sensor_prefix)/imu/imu" to="imu"/>

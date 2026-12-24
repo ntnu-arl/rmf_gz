@@ -336,7 +336,7 @@ def _round(x: Optional[float], nd: int = 4) -> Optional[float]:
     return None if x is None else round(x, nd)
 
 
-# [solver_failed, cbf_violated, fov_violated, h_min, cert_age, n_buffered(, h_obst)], see sim_node_lidar2.py
+# [solver_failed, cbf_violated, fov_violated, h_min, cert_age, n_buffered(, h_obst)], see nCBF3D G_ROS_interface/ROS2/ncbf_node.py (DIAG_TOPIC)
 FILTER_DIAG_TOPIC = '/rmf/filter/diag'
 # age of the newest observation at every filter tick [s], see node_base.py
 SCAN_AGE_TOPIC = '/rmf/filter/scan_age'
@@ -652,6 +652,9 @@ def run_single(
     rtf           = rtf_override if rtf_override is not None else sim_cfg.get('real_time_factor', 1.0)
 
     robot_name = sim_cfg.get('robot_name', 'rmf')
+    # model file resources/robots/<robot_type>/model.sdf (e.g. rmf_planar, the multirotor held in the
+    # horizontal plane); topics keep robot_name. Default: the launch file's default, rmf
+    robot_type = sim_cfg.get('robot_type', 'rmf')
     spawn_x    = sim_cfg.get('spawn_pose', {}).get('x', 0.0)
     spawn_y    = sim_cfg.get('spawn_pose', {}).get('y', 0.0)
     spawn_z    = sim_cfg.get('spawn_pose', {}).get('z', 1.0)
@@ -702,7 +705,7 @@ def run_single(
             "source install/setup.bash && "
             f"ros2 launch rmf_gz start_sim.launch.xml "
             f"world:={world} headless:={headless_str} "
-            f"robot_name:={robot_name} "
+            f"robot_name:={robot_name} robot_type:={robot_type} "
             f"update_rate:={rtf / world_step_size(world):g} "
             f"x:={spawn_x} y:={spawn_y} z:={spawn_z}"
         )
